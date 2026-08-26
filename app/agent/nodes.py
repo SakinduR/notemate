@@ -9,18 +9,22 @@ the corrective loop (retry retrieval if grading says it's weak) possible:
 the node itself doesn't need to know it might run twice.
 """
 
+from typing import Literal, Optional
+
 from langchain_groq import ChatGroq
 from langchain_ollama import ChatOllama
 from langchain_core.prompts import PromptTemplate
 from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.schema import NodeWithScore
+from llama_index.core.vector_stores import ExactMatchFilter, MetadataFilters
+from pydantic import BaseModel, Field
 from sentence_transformers import CrossEncoder
 
 from app.agent.state import GraphState
 from app.config import settings
 from app.embeddings import get_embed_model
 from app.llm import get_llm
-from app.vector_store import get_storage_context, get_vector_store
+from app.vector_store import get_chroma_collection, get_storage_context, get_vector_store
 
 # LlamaIndex's retriever needs Settings.embed_model to embed the query text
 # -- it defaults to OpenAI and errors without an OPENAI_API_KEY otherwise.
@@ -54,24 +58,170 @@ MAX_GENERATION_ATTEMPTS = 2
 NO_ANSWER_MESSAGE = "I cannot find the answer in the provided materials."
 
 
+# --- Retrieval planning (tool calling) -------------------------------------
+#
+# Every other LLM call in this file is plain text in/out; the graph's control
+# flow (loop back and retry, regenerate, stop) is decided by the routing
+# functions at the bottom, not by a model choosing actions. This is the one
+# place an LLM actually decides *what to call and with what arguments*:
+# retrieve_node asks the small model to plan one or more scoped searches
+# instead of always doing a single flat top-k over the whole session.
+#
+# Why this earns its place instead of being tool-calling for its own sake:
+# a session can hold multiple documents, but a flat similarity search has no
+# way to guarantee it pulls from more than one of them -- one document can
+# simply crowd out another in the top-k purely by embedding similarity. That
+# undercuts cross-document reasoning (one of this project's stated goals),
+# not just retrieval quality. Giving the model a real choice -- one broad
+# search, or several targeted ones (by document, by category) when the
+# question is explicitly comparative -- is the actual mechanism, not the
+# metadata filter itself (the old pre-agent query_pipeline.py already had a
+# metadata filter; the difference here is a model *deciding* whether/how to
+# use it, per query, instead of a single forced classification).
+#
+# Literal values below must match app.chunking.SOURCE_TYPES -- duplicated
+# here (rather than built from that list dynamically) because Pydantic/
+# LangChain render a static Literal as an enum in the tool schema shown to
+# the model, which is what makes the small model reliably pick a valid
+# value; that structure is lost if this were a plain `str` field.
+class DocumentSearch(BaseModel):
+    """One retrieval call, optionally scoped to a category or a specific file."""
+
+    source_type: Optional[Literal["lecture_slides", "reference_book", "past_paper", "general_notes"]] = Field(
+        default=None,
+        description="Restrict this search to chunks of this type. Leave unset to search all types.",
+    )
+    file_name: Optional[str] = Field(
+        default=None,
+        description="Restrict this search to this exact uploaded file name. Leave unset to search all files.",
+    )
+
+
+class PlanSearches(BaseModel):
+    """Plan one or more retrieval calls for a user's question.
+
+    Use a single unfiltered search for most questions. Use multiple entries,
+    one per document or category, only when the question explicitly asks to
+    compare or combine information across specific documents or types --
+    that way each source gets its own dedicated search instead of competing
+    for the same top-k slots in one merged search.
+    """
+
+    searches: list[DocumentSearch] = Field(min_length=1, max_length=4)
+
+
+_retrieval_planner = _ollama_llm.bind_tools([PlanSearches])
+
+_PLAN_SEARCHES_PROMPT = PromptTemplate.from_template(
+    "You are planning how to search a student's uploaded documents to answer their question.\n"
+    "Available documents in this session:\n{document_list}\n\n"
+    "Question: {question}\n\n"
+    "Call plan_searches with your plan."
+)
+
+
+def _list_available_documents(collection_name: str) -> list[dict]:
+    """Distinct (file_name, source_type) pairs currently in this session's
+    collection -- what the planner is allowed to reference. Without this,
+    the model would be guessing at file names that may not exist.
+    """
+    result = get_chroma_collection(collection_name).get(include=["metadatas"])
+    seen: dict[str, str | None] = {}
+    for metadata in result["metadatas"]:
+        file_name = metadata.get("file_name")
+        if file_name and file_name not in seen:
+            seen[file_name] = metadata.get("source_type")
+    return [{"file_name": name, "source_type": source_type} for name, source_type in seen.items()]
+
+
+def _resolve_file_name(candidate: str | None, available_file_names: list[str]) -> str | None:
+    """Chroma's file_name filter is an exact match, but a small local model
+    doesn't always reproduce a file name precisely (observed: it dropped a
+    "L01 - " prefix in testing). Falls back to a substring match against the
+    real list before giving up on the filter -- silently returning zero
+    results because of a near-miss string would be worse than a loose match.
+    """
+    if candidate is None:
+        return None
+    if candidate in available_file_names:
+        return candidate
+    for real_name in available_file_names:
+        if candidate in real_name or real_name in candidate:
+            return real_name
+    return None
+
+
+def _plan_searches(query: str, collection_name: str) -> list[DocumentSearch]:
+    documents = _list_available_documents(collection_name)
+
+    # Nothing to compare across with 0-1 documents -- skip the planning call
+    # entirely rather than pay an LLM round-trip for a decision with only
+    # one possible answer.
+    if len(documents) <= 1:
+        return [DocumentSearch()]
+
+    file_names = [d["file_name"] for d in documents]
+    document_list = "\n".join(f"- {d['file_name']} ({d['source_type']})" for d in documents)
+    prompt = _PLAN_SEARCHES_PROMPT.format(document_list=document_list, question=query)
+
+    response = _retrieval_planner.invoke(prompt)
+    if not response.tool_calls:
+        return [DocumentSearch()]
+
+    try:
+        plan = PlanSearches.model_validate(response.tool_calls[0]["args"])
+    except Exception:  # noqa: BLE001 -- a malformed plan falls back to an unfiltered search, not a crash
+        return [DocumentSearch()]
+
+    for search in plan.searches:
+        search.file_name = _resolve_file_name(search.file_name, file_names)
+
+    return plan.searches
+
+
+def _build_metadata_filters(search: DocumentSearch) -> MetadataFilters | None:
+    filters = []
+    if search.source_type:
+        filters.append(ExactMatchFilter(key="source_type", value=search.source_type))
+    if search.file_name:
+        filters.append(ExactMatchFilter(key="file_name", value=search.file_name))
+    return MetadataFilters(filters=filters) if filters else None
+
+
 def retrieve_node(state: GraphState) -> dict:
     """Fetch candidate chunks from Chroma for the current search query.
 
     Reuses the same LlamaIndex + Chroma wiring as the CLI query pipeline
     (app/vector_store.py) -- the retrieval mechanics don't change just
-    because an agent is calling it instead of a script.
+    because an agent is calling it instead of a script. What's different
+    from a plain single search is _plan_searches deciding whether this
+    should be one broad search or several scoped ones (see the module
+    docstring above this section for why).
     """
     vector_store = get_vector_store(state["collection_name"])
     storage_context = get_storage_context(vector_store)
     index = VectorStoreIndex.from_vector_store(vector_store, storage_context=storage_context)
 
-    retriever = index.as_retriever(similarity_top_k=6)
-    retrieved_nodes = retriever.retrieve(state["query"])
+    searches = _plan_searches(state["query"], state["collection_name"])
+    top_k = 6 if len(searches) == 1 else max(2, 6 // len(searches))
 
-    return {
-        "retrieved_nodes": retrieved_nodes,
-        "trace": [f"Retrieved {len(retrieved_nodes)} candidate chunks for query: {state['query']!r}"],
-    }
+    retrieved_nodes: list[NodeWithScore] = []
+    seen_node_ids: set[str] = set()
+    trace = []
+
+    for search in searches:
+        retriever = index.as_retriever(similarity_top_k=top_k, filters=_build_metadata_filters(search))
+        nodes = retriever.retrieve(state["query"])
+
+        for node in nodes:
+            if node.node_id not in seen_node_ids:
+                seen_node_ids.add(node.node_id)
+                retrieved_nodes.append(node)
+
+        scope = search.file_name or search.source_type or "all documents"
+        trace.append(f"Searched {scope!r}: found {len(nodes)} chunks")
+
+    return {"retrieved_nodes": retrieved_nodes, "trace": trace}
 
 
 _REWRITE_PROMPT = PromptTemplate.from_template(
