@@ -340,10 +340,26 @@ _GENERATE_PROMPT_TMPL = (
     "than the question -- e.g. an acronym where the question spells the term out (COCOMO / "
     "Constructive Cost Model), or vice versa -- so match by meaning, not literal word overlap. "
     'If the answer truly isn\'t supported by the context, respond with exactly: "{no_answer}"\n'
-    "Cite every claim with the bracketed source tag it came from, e.g. [1].\n\n"
+    "Cite every claim with the bracketed source tag it came from, e.g. [1].\n"
+    "{previous_attempt_note}\n"
     "Context:\n{context}\n\n"
     "Question: {question}\n"
     "Answer:"
+)
+
+# Only filled in on a regenerate pass (see generate_answer_node) -- gives the
+# model the rejected answer instead of asking the same question blind a
+# second time. Without this, a regenerate attempt gets an identical prompt
+# to attempt 1 (same context, same question, temperature=0), so it has no
+# real mechanism to produce a different -- hopefully better grounded --
+# answer, unlike the rewrite/retry loop where a rewritten query genuinely
+# changes what gets retrieved.
+_PREVIOUS_ATTEMPT_NOTE_TMPL = (
+    "\nYour previous answer was:\n{previous_answer}\n"
+    "That answer was judged not fully supported by the context above -- some claim in it "
+    "wasn't backed by the provided sources. Answer again, using only what the context "
+    "directly supports, and drop or soften any claim you can't point to a specific source "
+    "for.\n"
 )
 
 
@@ -365,12 +381,24 @@ def generate_answer_node(state: GraphState) -> dict:
         }
 
     context = _format_context(state["relevant_nodes"])
+
+    previous_attempt_note = ""
+    is_regeneration = state.get("generation_attempts", 0) > 0 and state.get("answer")
+    if is_regeneration:
+        previous_attempt_note = _PREVIOUS_ATTEMPT_NOTE_TMPL.format(previous_answer=state["answer"])
+
     prompt = _GENERATE_PROMPT_TMPL.format(
-        no_answer=NO_ANSWER_MESSAGE, context=context, question=state["original_query"]
+        no_answer=NO_ANSWER_MESSAGE,
+        context=context,
+        question=state["original_query"],
+        previous_attempt_note=previous_attempt_note,
     )
 
     answer = None
     trace = []
+
+    if is_regeneration:
+        trace.append("Regenerating -- previous answer failed groundedness, feeding it back to the model.")
 
     if settings.groq_api_key:
         try:
