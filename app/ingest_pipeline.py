@@ -20,7 +20,7 @@ def run_ingestion(
     Settings.embed_model = get_embed_model()
     Settings.llm = None
 
-    print("Connecting to ChromaDB server...")
+    print("Connecting to vector store...")
     storage_context = get_storage_context(get_vector_store(collection_name))
 
     print(f"Loading documents from {data_dir or 'the configured data directory'}...")

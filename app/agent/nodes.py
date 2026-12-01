@@ -12,7 +12,6 @@ the node itself doesn't need to know it might run twice.
 from typing import Literal, Optional
 
 from langchain_groq import ChatGroq
-from langchain_ollama import ChatOllama
 from langchain_core.prompts import PromptTemplate
 from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.schema import NodeWithScore
@@ -23,8 +22,8 @@ from sentence_transformers import CrossEncoder
 from app.agent.state import GraphState
 from app.config import settings
 from app.embeddings import get_embed_model
-from app.llm import get_llm
-from app.vector_store import get_chroma_collection, get_storage_context, get_vector_store
+from app.llm import get_llm, get_small_llm
+from app.vector_store import get_storage_context, get_vector_store, list_chunk_metadata
 
 # LlamaIndex's retriever needs Settings.embed_model to embed the query text
 # -- it defaults to OpenAI and errors without an OPENAI_API_KEY otherwise.
@@ -46,7 +45,8 @@ Settings.embed_model = get_embed_model()
 #    that's been removed in the transformers version this project already
 #    depends on for embeddings -- sentence-transformers' CrossEncoder runs
 #    the same bge-reranker-base model without that conflict.)
-_ollama_llm = ChatOllama(model=settings.ollama_model, base_url=settings.ollama_base_url, temperature=0)
+# (Named _ollama_llm for history; it's Groq when SMALL_LLM_PROVIDER=groq.)
+_ollama_llm = get_small_llm()
 _reranker = CrossEncoder(settings.reranker_model_name)
 
 # Tuning constants for the two correction loops (see state.py's
@@ -125,9 +125,8 @@ def _list_available_documents(collection_name: str) -> list[dict]:
     collection -- what the planner is allowed to reference. Without this,
     the model would be guessing at file names that may not exist.
     """
-    result = get_chroma_collection(collection_name).get(include=["metadatas"])
     seen: dict[str, str | None] = {}
-    for metadata in result["metadatas"]:
+    for metadata in list_chunk_metadata(collection_name):
         file_name = metadata.get("file_name")
         if file_name and file_name not in seen:
             seen[file_name] = metadata.get("source_type")
@@ -164,7 +163,10 @@ def _plan_searches(query: str, collection_name: str) -> list[DocumentSearch]:
     document_list = "\n".join(f"- {d['file_name']} ({d['source_type']})" for d in documents)
     prompt = _PLAN_SEARCHES_PROMPT.format(document_list=document_list, question=query)
 
-    response = _retrieval_planner.invoke(prompt)
+    try:
+        response = _retrieval_planner.invoke(prompt)
+    except Exception:  # noqa: BLE001 -- e.g. Groq rejecting a malformed tool call (400 tool_use_failed); fall back to an unfiltered search
+        return [DocumentSearch()]
     if not response.tool_calls:
         return [DocumentSearch()]
 

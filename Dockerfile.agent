@@ -1,0 +1,56 @@
+# Image for hosting the agent alone (main.py, POST /chat on :8000) on WSO2
+# Agent Manager. The full web stack (api/, frontend, compose) uses ./Dockerfile.
+#
+# Everything the agent talks to is external: Pinecone (vectors), Gemini +
+# Groq (LLMs) -- set SMALL_LLM_PROVIDER=groq and the API keys as env vars on
+# the platform. No Ollama/Chroma containers.
+
+FROM python:3.13-slim
+
+WORKDIR /srv
+
+# libgomp1 -- OpenMP runtime torch/sentence-transformers need at import time.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+# See ./Dockerfile for why pip is upgraded and torch is installed first from
+# the CPU-only wheel index (avoids several GB of unused CUDA wheels).
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir -r requirements.txt
+
+# Bake the embedding + reranker weights into the image so a cold start
+# doesn't spend minutes downloading them from Hugging Face. If you override
+# EMBED_MODEL_NAME / RERANKER_MODEL_NAME at runtime, pass the same values as
+# build args or the new models get downloaded at startup instead.
+ARG EMBED_MODEL_NAME=BAAI/bge-small-en-v1.5
+ARG RERANKER_MODEL_NAME=BAAI/bge-reranker-base
+ENV HF_HOME=/srv/hf_cache
+# LlamaIndex's HuggingFaceEmbedding passes its own cache dir to
+# sentence-transformers instead of using HF_HOME (and defaults to ~/.cache,
+# which the non-root user can't create). Point it at the HF hub cache so the
+# baked embedding weights are found.
+ENV LLAMA_INDEX_CACHE_DIR=/srv/hf_cache/hub
+# Skips the ONNX/OpenVINO/duplicate-format weights (only safetensors is
+# loaded) and retries, since HF's CDN occasionally drops big downloads.
+RUN for model in "${EMBED_MODEL_NAME}" "${RERANKER_MODEL_NAME}"; do \
+      for attempt in 1 2 3 4 5; do \
+        python -c "import sys; from huggingface_hub import snapshot_download; \
+snapshot_download(sys.argv[1], ignore_patterns=['*.bin','*.onnx','*.h5','*.msgpack','*.ot','onnx/*','openvino/*'])" "$model" && break; \
+        [ "$attempt" = 5 ] && exit 1; \
+        echo "download of $model failed (attempt $attempt), retrying"; sleep 5; \
+      done; \
+    done
+
+COPY app/ ./app/
+COPY main.py .
+
+# Non-root with a numeric UID -- hosted Kubernetes-based platforms commonly
+# reject images that run as root or as a named user.
+RUN useradd --uid 10001 --no-create-home appuser && chown -R 10001 /srv
+USER 10001
+
+EXPOSE 8000
+
+CMD ["python", "main.py"]
