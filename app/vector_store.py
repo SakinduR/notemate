@@ -1,15 +1,23 @@
-from functools import lru_cache
+from __future__ import annotations
 
-import chromadb
-from chromadb.errors import NotFoundError
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
 from llama_index.core.storage.storage_context import StorageContext
 from llama_index.core.vector_stores.types import BasePydanticVectorStore
-from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.vector_stores.pinecone import PineconeVectorStore
 from pinecone import Pinecone, ServerlessSpec
 from pinecone.exceptions import NotFoundException
 
 from app.config import settings
+
+if TYPE_CHECKING:
+    import chromadb
+
+# chromadb and the LlamaIndex Chroma integration are imported inside the
+# Chroma-only code paths below, not at module load. The Agent Manager image
+# (Dockerfile.agent) only ever talks to Pinecone and doesn't install them --
+# see requirements.agent.txt.
 
 # Backend selection, first match wins: PINECONE_API_KEY -> Pinecone,
 # CHROMA_API_KEY -> Chroma Cloud, otherwise the local Chroma server.
@@ -36,6 +44,8 @@ def _pinecone_index():
 
 
 def _chroma_client() -> chromadb.ClientAPI:
+    import chromadb
+
     if settings.chroma_api_key:
         return chromadb.CloudClient(
             tenant=settings.chroma_tenant or None,
@@ -79,6 +89,8 @@ def delete_collection(collection_name: str) -> None:
         except NotFoundException:
             pass
         return
+    from chromadb.errors import NotFoundError
+
     try:
         _chroma_client().delete_collection(collection_name)
     except NotFoundError:
@@ -89,6 +101,8 @@ def get_vector_store(collection_name: str | None = None) -> BasePydanticVectorSt
     name = collection_name or settings.chroma_collection
     if _use_pinecone():
         return PineconeVectorStore(pinecone_index=_pinecone_index(), namespace=name)
+    from llama_index.vector_stores.chroma import ChromaVectorStore
+
     return ChromaVectorStore(chroma_collection=get_chroma_collection(name))
 
 

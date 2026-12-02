@@ -13,12 +13,22 @@ WORKDIR /srv
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+# Non-root with a numeric UID -- hosted Kubernetes-based platforms commonly
+# reject images that run as root or as a named user. Created up front, with
+# /srv and the model cache owned by it BEFORE anything large lands there:
+# a `chown -R` at the end would rewrite every file under /srv into a new
+# layer, storing the baked model weights twice (~1.2 GB extra), which pushed
+# the image past Agent Manager's 2 GiB build workspace.
+RUN useradd --uid 10001 --no-create-home appuser \
+    && mkdir -p /srv/hf_cache && chown 10001 /srv /srv/hf_cache
+
+COPY requirements.agent.txt .
 # See ./Dockerfile for why pip is upgraded and torch is installed first from
 # the CPU-only wheel index (avoids several GB of unused CUDA wheels).
+# requirements.agent.txt is the agent-only subset of requirements.txt.
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir -r requirements.agent.txt
 
 # Bake the embedding + reranker weights into the image so a cold start
 # doesn't spend minutes downloading them from Hugging Face. If you override
@@ -32,6 +42,8 @@ ENV HF_HOME=/srv/hf_cache
 # which the non-root user can't create). Point it at the HF hub cache so the
 # baked embedding weights are found.
 ENV LLAMA_INDEX_CACHE_DIR=/srv/hf_cache/hub
+# Downloaded as the app user, so the weights are owned by it from the start.
+USER 10001
 # Skips the ONNX/OpenVINO/duplicate-format weights (only safetensors is
 # loaded) and retries, since HF's CDN occasionally drops big downloads.
 RUN for model in "${EMBED_MODEL_NAME}" "${RERANKER_MODEL_NAME}"; do \
@@ -43,13 +55,8 @@ snapshot_download(sys.argv[1], ignore_patterns=['*.bin','*.onnx','*.h5','*.msgpa
       done; \
     done
 
-COPY app/ ./app/
-COPY main.py .
-
-# Non-root with a numeric UID -- hosted Kubernetes-based platforms commonly
-# reject images that run as root or as a named user.
-RUN useradd --uid 10001 --no-create-home appuser && chown -R 10001 /srv
-USER 10001
+COPY --chown=10001 app/ ./app/
+COPY --chown=10001 main.py .
 
 EXPOSE 8000
 
