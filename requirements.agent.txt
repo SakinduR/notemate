@@ -1,0 +1,19 @@
+# Dependencies for the agent-only image (Dockerfile.agent -> main.py).
+# A subset of requirements.txt, same pins: the agent talks to Pinecone,
+# Gemini and Groq only, so the web app's database/auth/upload packages,
+# the PDF ingestion stack, Chroma and Ollama are left out to keep the image
+# under Agent Manager's build workspace limit. Keep pins in sync with
+# requirements.txt when upgrading.
+llama-index-core==0.14.21
+llama-index-embeddings-huggingface==0.7.0
+llama-index-llms-google-genai==0.9.1
+llama-index-vector-stores-pinecone==0.10.0
+pinecone==9.1.0
+langgraph==1.2.10
+langchain-core==1.5.3
+langchain-groq==1.1.3
+sentence-transformers==5.4.1
+python-dotenv==1.2.2
+fastapi==0.141.1
+uvicorn==0.45.0
+pydantic==2.13.3

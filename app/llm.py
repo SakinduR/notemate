@@ -1,6 +1,5 @@
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_groq import ChatGroq
-from langchain_ollama import ChatOllama
 from llama_index.llms.google_genai import GoogleGenAI
 
 from app.config import settings
@@ -21,4 +20,7 @@ def get_small_llm() -> BaseChatModel:
         if not settings.groq_api_key:
             raise ValueError("SMALL_LLM_PROVIDER=groq needs GROQ_API_KEY")
         return ChatGroq(model=settings.groq_small_model, api_key=settings.groq_api_key, temperature=0)
+    # Imported here so the Agent Manager image (groq only) needn't install it.
+    from langchain_ollama import ChatOllama
+
     return ChatOllama(model=settings.ollama_model, base_url=settings.ollama_base_url, temperature=0)
