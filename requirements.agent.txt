@@ -17,3 +17,4 @@ python-dotenv==1.2.2
 fastapi==0.141.1
 uvicorn==0.45.0
 pydantic==2.13.3
+amp-instrumentation==0.4.1

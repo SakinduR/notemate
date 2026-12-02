@@ -69,4 +69,4 @@ COPY --chown=10001 main.py .
 
 EXPOSE 8000
 
-CMD ["python", "main.py"]
+CMD ["amp-instrument", "python", "main.py"]
